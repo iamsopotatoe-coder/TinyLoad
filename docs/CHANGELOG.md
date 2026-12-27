@@ -1,6 +1,16 @@
 
 # Changelog
 
+## TinyLoad v7.5
+* per file keys: every pack gets a random nonce, stubKey = baseKey mixed with it. was the same for everyone before
+* nonce only exists VM encrypted in a new NvmHead region between the stub and the tail. static unpackers now have to implement the whole VM interpreter before a single tail field opens
+* tail TLV stream is encrypted with a stubKey seeded keystream now, hex editor record walking gets garbage
+* up to 8 decoy TLV records with random ids/sizes shuffled in, stream length different every pack
+* .pxkey guard block removed (RIP james bond constants), XXTEA key words live in the tail masked with pxKeyMask(stubKey, j)
+* file layout: [stub][NvmHead][tail][overlay chunks][tailOff][16 bytes junk]
+* bugfix: serializeTail stack smash with 224 byte dispOff records
+* bugfix: stub read the NvmHead at the tail offset instead of the region start
+
 ## TinyLoad v7.4
 * VM cipher keys are derived at runtime now instead of sitting in the bytecode as immediates
 * VM bytecode is different every build
