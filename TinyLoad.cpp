@@ -1,4 +1,4 @@
-// Tinyload v7.4, MIT license, https://github.com/iamsopotatoe-coder/TinyLoad/
+// Tinyload v7.5, MIT license, https://github.com/iamsopotatoe-coder/TinyLoad/
 #include <windows.h>
 #include <vector>
 #include <string>
@@ -205,11 +205,16 @@ static void sysBind() {
 #define NtSetInfo  (*_NtSetInfoTh)
 
 //dual thread key recombination
+// v7.5: the encoded key words live in the Tail (pxEnc[]) and are unmasked with
+// stubKey-derived masks -- the old .pxkey section block with fixed XOR constants
+// is gone.
 struct PxTR_Context {
     DWORD k[4];          // [0,1] from Thread A, [2,3] from Thread B
     HANDLE fenceEvent;
     BYTE* target;
     SIZE_T length;
+    DWORD* enc;          // encoded key words from Tail.pxEnc (copied; scrubbed after use)
+    const DWORD* mask;   // pxKeyMask(stubKey, j)
 };
 
 #define XXTEA_DELTA 0x9E3779B9
@@ -251,20 +256,14 @@ static void xxteaEncrypt(DWORD* v, int n, const DWORD key[4]) {
 #undef XXTEA_MX
 #undef XXTEA_DELTA
 
-// Encoded key words 
-__attribute__((section(".pxkey")))
-static volatile struct {
-    DWORD guard1;
-    DWORD k0, k1, k2, k3;
-    DWORD guard2;
-} _pxBlock = { 0xC0DE1337, 0xFEEDF00D, 0xCAFEBABE, 0xDEADBEEF, 0x8BADF00D, 0xB007DEAD };  //james bond reference :D
-static DWORD _pxRead(int i) { volatile DWORD _keep = _pxBlock.guard2; return ((&_pxBlock.k0)[i]) ^ (_keep & 0); }
+// Encoded key words now live in the Tail (pxEnc[]); see pxKeyMask().
+
 
 static DWORD WINAPI PxTR_ThreadA(LPVOID p) {
     PxTR_Context* ctx = (PxTR_Context*)p;
     // decode Thread A's key halves
-    DWORD k0 = _pxRead(0) ^ 0xFEEDF00D;
-    DWORD k1 = _pxRead(1) ^ 0xCAFEBABE;
+    DWORD k0 = ctx->enc[0] ^ ctx->mask[0];
+    DWORD k1 = ctx->enc[1] ^ ctx->mask[1];
     NtWaitObj(ctx->fenceEvent, FALSE, NULL);
     // recombine transiently
     ctx->k[0] = k0; ctx->k[1] = k1;
@@ -277,16 +276,16 @@ static DWORD WINAPI PxTR_ThreadA(LPVOID p) {
     for (size_t i = nWords * 4; i < ctx->length; i++)
         ctx->target[i] ^= (BYTE)(tailKey >> ((i & 3) * 8));
     // obfuscae all key material
-    _pxBlock.k0 = 0; _pxBlock.k1 = 0;
     ctx->k[0] = 0; ctx->k[1] = 0; ctx->k[2] = 0; ctx->k[3] = 0;
+    ctx->enc[0] = 0; ctx->enc[1] = 0;
     return 0;
 }
 
 static DWORD WINAPI PxTR_ThreadB(LPVOID p) {
     PxTR_Context* ctx = (PxTR_Context*)p;
-    ctx->k[2] = _pxRead(2) ^ 0xDEADBEEF;
-    ctx->k[3] = _pxRead(3) ^ 0x8BADF00D;
-    _pxBlock.k2 = 0; _pxBlock.k3 = 0;
+    ctx->k[2] = ctx->enc[2] ^ ctx->mask[2];
+    ctx->k[3] = ctx->enc[3] ^ ctx->mask[3];
+    ctx->enc[2] = 0; ctx->enc[3] = 0;
     SetEvent(ctx->fenceEvent);
     return 0;
 }
@@ -372,15 +371,42 @@ struct Tail {
     uint32_t chunkSz[4];
     uint8_t  chunkOrder[4];
     uint8_t  chunkCnt;
+    // v7.5: encoded XXTEA key words; real key = pxEnc[j] ^ pxKeyMask(stubKey, j)
+    DWORD    pxEnc[4];
 };
 #pragma pack(pop)
 
 #define TAIL_SERIALIZED_SZ (sizeof(Tail) + TF_COUNT * 3)
 
+// v7.5 (#3): up to 8 decoy TLV records (3-byte header + up to 16 payload bytes)
+#define TAIL_MAX_DECOYS 8
+#define TAIL_DECOY_MAX (3 + 16)
+#define TAIL_SER_MAX (TAIL_SERIALIZED_SZ + TAIL_MAX_DECOYS * TAIL_DECOY_MAX)
+
+// v7.5 (#4): VM-protected nonce region, placed between the stub image and the
+// Tail at a position the stub can locate without any decryption (the tail
+// offset field is XOR'd with baseKey). All fields are obfuscated with baseKey
+// only, so the stub recovers the nonce -- and thus stubKey -- before it can
+// decrypt anything else. vmCode is padded to a fixed size with encoded NOPs so
+// the region has a deterministic layout.
+#define NVM_CODE_SZ 1024
+#pragma pack(push, 1)
+struct NvmHead {
+    BYTE     vmCode[NVM_CODE_SZ];      // decryptor bytecode (XOR baseKey stream)
+    BYTE     subtables[4][8];          // opcode tables (XOR baseKey stream)
+    uint64_t dispOff[NUM_OPS];         // label offsets (already dispKey-XORed)
+    uint64_t dispKeyX;                 // dispKey ^ baseKey
+    BYTE     encNonce[16];             // VM-encrypted nonce
+};
+#pragma pack(pop)
+#define NVM_REGION_SZ sizeof(NvmHead)
+
+
 // Tail field table for shuffled serialization
 enum { TF_SIG, TF_ORIGSZ, TF_PACKSZ, TF_FLAGS, TF_DISPOFF, TF_SUBTABLES,
        TF_VMCODESZ, TF_DISPKEY, TF_CANARYOFF, TF_CANARYEXP, TF_CANARYCNT,
-       TF_PAYHASH, TF_CHUNKOFF, TF_CHUNKSZ, TF_CHUNKORDER, TF_CHUNKCNT, TF_COUNT };
+       TF_PAYHASH, TF_CHUNKOFF, TF_CHUNKSZ, TF_CHUNKORDER, TF_CHUNKCNT,
+       TF_PXKEY, TF_COUNT };
 struct TailField { uint8_t id; uint16_t off; uint16_t sz; };
 static const TailField g_tailFields[TF_COUNT] = {
     {TF_SIG,        offsetof(Tail,sig),        sizeof(((Tail*)0)->sig)},
@@ -399,11 +425,14 @@ static const TailField g_tailFields[TF_COUNT] = {
     {TF_CHUNKSZ,    offsetof(Tail,chunkSz),    sizeof(((Tail*)0)->chunkSz)},
     {TF_CHUNKORDER, offsetof(Tail,chunkOrder), sizeof(((Tail*)0)->chunkOrder)},
     {TF_CHUNKCNT,   offsetof(Tail,chunkCnt),   sizeof(((Tail*)0)->chunkCnt)},
+    {TF_PXKEY,      offsetof(Tail,pxEnc),      sizeof(((Tail*)0)->pxEnc)},
 };
+
+static void tlvCrypt(BYTE* p, size_t n, uint32_t seed); // defined next to stubHash
 
 static Bytes serializeTail(const Tail& t, uint32_t seed) {
     Bytes out;
-    out.reserve(512);
+    out.reserve(TAIL_SER_MAX);
     int order[TF_COUNT];
     for (int i = 0; i < TF_COUNT; i++) order[i] = i;
     // Fisher Yates
@@ -413,27 +442,60 @@ static Bytes serializeTail(const Tail& t, uint32_t seed) {
         int j = (int)(((uint64_t)s * (i + 1)) >> 32);
         int tmp = order[i]; order[i] = order[j]; order[j] = tmp;
     }
+    // v7.5 (#3): build records (real + decoys), then shuffle the whole set, so
+    // both record order and the stream length vary per pack.
+    std::vector<Bytes> recs;
+    recs.reserve(TF_COUNT + TAIL_MAX_DECOYS);
     for (int fi = 0; fi < TF_COUNT; fi++) {
         const auto& f = g_tailFields[order[fi]];
-        out.push_back(f.id);
-        out.push_back(f.sz & 0xFF);
-        out.push_back((f.sz >> 8) & 0xFF);
-        out.insert(out.end(), (BYTE*)&t + f.off, (BYTE*)&t + f.off + f.sz);
+        Bytes r;
+        r.push_back(f.id); r.push_back(f.sz & 0xFF); r.push_back((f.sz >> 8) & 0xFF);
+        r.insert(r.end(), (BYTE*)&t + f.off, (BYTE*)&t + f.off + f.sz);
+        recs.push_back(std::move(r));
     }
+    // decoy records: ids beyond TF_COUNT, random sizes
+    for (int d = 0; d < TAIL_MAX_DECOYS; d++) {
+        s = s * 1103515245 + 12345;
+        int present = (int)((s >> 24) & 1);          // ~half the packs carry each decoy
+        s = s * 1103515245 + 12345;
+        if (!present) continue;
+        Bytes r;
+        r.push_back((BYTE)(TF_COUNT + ((s >> 16) & 0x3F)));  // 17..80
+        s = s * 1103515245 + 12345;
+        uint16_t dsz = (uint16_t)((s >> 20) & 0x0F);         // 0..15
+        r.push_back(dsz & 0xFF); r.push_back((dsz >> 8) & 0xFF);
+        for (uint16_t b = 0; b < dsz; b++) {
+            s = s * 1103515245 + 12345;
+            r.push_back((BYTE)(s >> 16));
+        }
+        recs.push_back(std::move(r));
+    }
+    // shuffle records
+    for (int i = (int)recs.size() - 1; i > 0; i--) {
+        s = s * 1103515245 + 12345;
+        int j = (int)(((uint64_t)s * (i + 1)) >> 32);
+        std::swap(recs[i], recs[j]);
+    }
+    for (const auto& r : recs) {
+        out.insert(out.end(), r.begin(), r.end());
+    }
+    // v7.5 (#2): keystream over the whole TLV stream
+    tlvCrypt(out.data(), out.size(), seed);
     return out;
 }
 
-static bool parseTail(const Bytes& data, size_t pos, Tail& t, size_t endPos) {
-    memset(&t, 0, sizeof(t));
+static bool parseTail(const Bytes& data, size_t pos, Tail& t, size_t endPos) {    memset(&t, 0, sizeof(t));
     int fieldsFound = 0;
     while (pos + 3 <= endPos && fieldsFound < TF_COUNT) {
         uint8_t id = data[pos];
         uint16_t sz = data[pos + 1] | ((uint16_t)data[pos + 2] << 8);
         pos += 3;
         if (pos + sz > endPos) return false;
-        if (id >= TF_COUNT) return false;
+        // v7.5 (#3): tolerate decoy records -- unknown ids and known ids with a
+        // wrong size are skipped, not fatal
+        if (id >= TF_COUNT) { pos += sz; continue; }
         const auto& f = g_tailFields[id];
-        if (sz != f.sz) return false;
+        if (sz != f.sz) { pos += sz; continue; }
         memcpy((BYTE*)&t + f.off, &data[pos], sz);
         pos += sz;
         fieldsFound++;
@@ -537,7 +599,9 @@ bool saveFile(const std::string& p, const Bytes& d) {
     return f.good();
 }
 
-// fold over the stub .text, shared by packer + stub
+// fold over the stub .text only ("baseKey"). v7.5: the real working key
+// ("stubKey") = mixNonce(baseKey, nonce) where the nonce is recovered from the
+// VM-protected region at the end of the stub image -- see NvmHead.
 static uint64_t stubHash(const Bytes& b) {
     uint64_t k = 0x9E3779B97F4A7C15ull;
     for (size_t i = 0x1000; i < b.size() && i < 0x2000; i++) {
@@ -545,6 +609,36 @@ static uint64_t stubHash(const Bytes& b) {
     }
     return k;
 }
+
+// v7.5: working key = baseKey mixed with the per-pack nonce (recovered via VM)
+static uint64_t mixNonce(uint64_t baseKey, const BYTE nonce[16]) {
+    uint64_t a, b;
+    memcpy(&a, nonce, 8);
+    memcpy(&b, nonce + 8, 8);
+    uint64_t v = a * 0x9E3779B97F4A7C15ull;
+    v ^= (b << 17) | (b >> 47);
+    return baseKey ^ v;
+}
+
+// v7.5: keystream over the serialized TLV stream (#2) -- seeded from
+// stubKey ^ final file size, so the whole tail is opaque without the keys.
+static void tlvCrypt(BYTE* p, size_t n, uint32_t seed) {
+    uint32_t s = seed;
+    for (size_t i = 0; i < n; i++) {
+        s = s * 1664525u + 1013904223u;
+        p[i] ^= (BYTE)(s >> 24);
+    }
+}
+
+
+// v7.5: per-word mask for the XXTEA key material stored in the Tail (pxEnc[]).
+// Derived from stubKey -- no fixed magic constants, and no guard scan needed.
+static DWORD pxKeyMask(uint64_t stubKey, int j) {
+    uint64_t v = stubKey ^ (0x9E3779B97F4A7C15ull * (uint64_t)(j + 1));
+    v = (v << 31) | (v >> 33);
+    return (DWORD)(v ^ (v >> 32));
+}
+
 
 // lz v2
 #define LZ_WINDOW 0xFFFFF
@@ -1886,6 +1980,7 @@ static struct {
     BYTE* payPtr;
     Bytes pay;
     uint64_t k1, k2;
+    DWORD nvmOff;   // v7.5: offset of the VM-protected nonce region
 } g_st;
 
 static int s_chk() {
@@ -1923,16 +2018,22 @@ static int s_ld() {
         case 0: {
             noiseDecrypt();
             g_st.blob = loadFile(g_st.self);
-            if (g_st.blob.size() < TAIL_SERIALIZED_SZ + 4) return -2;
+            if (g_st.blob.size() < 0x2000 + NVM_REGION_SZ + 0x14 + TAIL_SER_MAX) return -2;
             cf = 1;
         } break;
         case 1: {
-            uint64_t sk = stubHash(g_st.blob);
-            g_st.off = *(DWORD*)&g_st.blob[g_st.blob.size() - 4] ^ (DWORD)(sk & 0xFFFFFFFF);
+            uint64_t baseKey = stubHash(g_st.blob);
+            // v7.5 layout: [stub][NvmHead][tail TLV stream][overlay chunks][tailOff (4)][junk (16)]
+            // tailOff is XOR'd with baseKey (the nonce -- and thus stubKey -- is not
+            // available until the NVM region has been VM-decrypted)
+            if (g_st.blob.size() < 0x14) return -2;
+            g_st.nvmOff = *(DWORD*)&g_st.blob[g_st.blob.size() - 0x14] ^ (DWORD)(baseKey & 0xFFFFFFFF);
+            if (g_st.nvmOff < 0x400 || (size_t)g_st.nvmOff + NVM_REGION_SZ + TAIL_SER_MAX > g_st.blob.size()) return -2;
+            g_st.off = g_st.nvmOff + NVM_REGION_SZ;
             if (opqTrue()) { cf = 2; } else { opqDead(g_st.blob.data(), 32); return -2; }
         } break;
         case 2: {
-            if (g_st.off + TAIL_SERIALIZED_SZ > g_st.blob.size()) return -2;
+            if ((size_t)g_st.off + TAIL_SER_MAX > g_st.blob.size()) return -2;
             return 2;
         }
         default: return -2;
@@ -1952,10 +2053,29 @@ static int s_prs() {
         switch (cf) {
         case 0: {
             noiseDecrypt();
-            if (!parseTail(g_st.blob, g_st.off, _ts, g_st.off + TAIL_SERIALIZED_SZ)) return -2;
+            // v7.5 (#4): recover the nonce through its own VM, then derive stubKey
+            uint64_t baseKey = stubHash(g_st.blob);
+            BYTE nonce[16];
+            {
+                NvmHead nv;
+                memcpy(&nv, &g_st.blob[g_st.nvmOff], sizeof(nv));
+                for (int i = 0; i < NVM_CODE_SZ; i++) nv.vmCode[i] ^= (BYTE)(baseKey >> ((i * 3) & 63));
+                for (int i = 0; i < (int)sizeof(nv.subtables); i++)
+                    ((BYTE*)nv.subtables)[i] ^= (BYTE)(baseKey >> ((i * 5) & 63));
+                uint64_t dispKey = nv.dispKeyX ^ baseKey;
+                VMK nk; uint8_t phN[8]; memcpy(phN, &baseKey, 8);
+                vmkInit(nk, baseKey, phN); vmkStep(nk, 16);
+                uint64_t nk1, nk2; vmkFin(nk, nk1, nk2);
+                memcpy(nonce, nv.encNonce, 16);
+                vmRun(nonce, 16, nv.vmCode, NVM_CODE_SZ, (const BYTE*)nv.subtables, nv.dispOff, dispKey, nk1, nk2);
+            }
+            stubKey = mixNonce(baseKey, nonce);
+            memset(nonce, 0, sizeof(nonce));
+            // v7.5 (#2/#3): decrypt the TLV stream in place, then parse (decoy records skipped)
+            uint32_t tseed = (uint32_t)(stubKey ^ (uint64_t)g_st.blob.size());
+            tlvCrypt(&g_st.blob[g_st.off], TAIL_SER_MAX, tseed);
+            if (!parseTail(g_st.blob, g_st.off, _ts, g_st.off + TAIL_SER_MAX)) return -2;
             g_st.t = &_ts;
-            // derive key from stub (.text, skip headers)
-            stubKey = stubHash(g_st.blob);
             // de XOR metadata fields
             g_st.t->origSz ^= (DWORD)(stubKey & 0xFFFFFFFF);
             g_st.t->packSz ^= (DWORD)((stubKey >> 32) & 0xFFFFFFFF);
@@ -2001,11 +2121,20 @@ static int s_prs() {
             }
             // dual thread
             {
-                BYTE* overlayStart = g_st.blob.data() + g_st.off + TAIL_SERIALIZED_SZ;
-                SIZE_T overlayLen = (SIZE_T)(g_st.blob.size() - 4 - (g_st.off + TAIL_SERIALIZED_SZ));
+                BYTE* overlayStart = g_st.blob.data() + g_st.off + TAIL_SER_MAX;
+                // overlay ends at the tailOff field (4) + trailing junk (16) = 0x14
+                SIZE_T overlayLen = (SIZE_T)(g_st.blob.size() - 0x14 - (g_st.off + TAIL_SER_MAX));
+                // v7.5: decode the XXTEA key words from the tail; masks derive from stubKey
+                DWORD encWords[4], masks[4];
+                for (int j = 0; j < 4; j++) {
+                    encWords[j] = g_st.t->pxEnc[j];
+                    masks[j] = pxKeyMask(stubKey, j);
+                }
                 PxTR_Context pxCtx;
                 pxCtx.target = overlayStart;
                 pxCtx.length = overlayLen;
+                pxCtx.enc = encWords;
+                pxCtx.mask = masks;
                 pxCtx.fenceEvent = CreateEventA(NULL, FALSE, FALSE, NULL);
                 if (pxCtx.fenceEvent) {
                     HANDLE hA=NULL, hB=NULL;
@@ -2026,7 +2155,7 @@ static int s_prs() {
                 DWORD off = g_st.t->chunkOff[ci];
                 DWORD sz  = g_st.t->chunkSz[ci];
                 if (!sz) continue;
-                if (off < g_st.off + TAIL_SERIALIZED_SZ || off + sz > g_st.blob.size() - 4) return -2;
+                if (off < (DWORD)(g_st.off + TAIL_SER_MAX) || off + sz > g_st.blob.size() - 0x14) return -2;
                 chunks[ci].assign(g_st.blob.begin() + off, g_st.blob.begin() + off + sz);
             }
             // reassemble in logical order
@@ -2043,9 +2172,9 @@ static int s_prs() {
             cf = 3;
         } break;
         case 2: {
-            // old format
-            size_t overlayEnd = g_st.blob.size() - 4;
-            for (size_t i = g_st.off + TAIL_SERIALIZED_SZ; i < overlayEnd; i++) {
+            // legacy (pre-chunk) path -- not produced since FLAG_CHUNK is always set
+            size_t overlayEnd = g_st.blob.size() - 0x14;
+            for (size_t i = g_st.off + TAIL_SER_MAX; i < overlayEnd; i++) {
                 interleaved.push_back(g_st.blob[i]);
             }
             cf = 3;
@@ -2063,8 +2192,10 @@ static int s_prs() {
             // verify sizes
             if (interleaved.size() != (size_t)g_st.t->vmCodeSz + (size_t)g_st.t->packSz) return -2;
             // store in g_st.blob so pointers remain valid
-            // reserialize tail into blob prefix
-            Bytes serTail = serializeTail(*g_st.t, 0); // seed=0 -> identity order
+            // reserialize tail into blob prefix (serializeTail encrypts; undo with
+            // the same keystream so parseTail sees plaintext)
+            Bytes serTail = serializeTail(*g_st.t, 0); // seed=0
+            tlvCrypt(serTail.data(), serTail.size(), 0);
             g_st.blob.resize(g_st.off + serTail.size());
             memcpy(&g_st.blob[g_st.off], serTail.data(), serTail.size());
             g_st.blob.insert(g_st.blob.end(), interleaved.begin(), interleaved.end());
@@ -2254,8 +2385,70 @@ bool pack(const std::string& in, const std::string& out, bool vm, bool comp, boo
     GetModuleFileNameA(NULL, self, MAX_PATH);
     Bytes stub = loadFile(self);
     if (stub.empty()) { printf(CLR_RED "error:" CLR_RST " cannot read stub from self\n"); return false; }
-    // derive key from stub for overlay encryption (skip headers: use .text)
-    uint64_t stubKey = stubHash(stub);
+    // v7.5: baseKey = fold over the stub's own .text (same for every pack).
+    uint64_t baseKey = stubHash(stub);
+    // v7.5 (#4): per-pack nonce, VM-encrypted inside the NvmHead region -- the
+    // working stubKey = mixNonce(baseKey, nonce) can only be derived after the
+    // stub's VM has run, so no key material is recoverable by a static fold.
+    BYTE nonce[16];
+    Bytes nvmRegion;
+    {
+        LARGE_INTEGER nqpc; QueryPerformanceCounter(&nqpc);
+        std::mt19937_64 nRng(GetTickCount64() ^ (uint64_t)nqpc.QuadPart ^ (uint64_t)(uintptr_t)&nonce);
+        for (int i = 0; i < 16; i++) nonce[i] = (BYTE)(nRng() & 0xFF);
+        // prime vmRun once so g_vmOffPtr holds the live label offsets
+        { BYTE d = 0; uint64_t z[NUM_OPS] = {}; vmRun(&d, 0, &d, 0, &d, z, 0, 0, 0); }
+        // nonce VM: own opcode scatter, keys derived from baseKey only (the stub
+        // must reconstruct them before any tail field is decrypted)
+        BYTE opmapN[NUM_OPS] = {};
+        BYTE subN[4][8];
+        for (int tb = 0; tb < 4; tb++)
+            for (int i = 0; i < 8; i++) subN[tb][i] = 0xFF;
+        std::mt19937 rngN((uint32_t)nRng());
+        struct SlotN { int t, i; };
+        SlotN slotsN[32];
+        int sn = 0;
+        for (int tb = 0; tb < 4; tb++)
+            for (int i = 0; i < 8; i++) slotsN[sn++] = {tb, i};
+        std::shuffle(slotsN, slotsN + 32, rngN);
+        for (int op = 0; op < NUM_OPS; op++) subN[slotsN[op].t][slotsN[op].i] = (BYTE)op;
+        for (int tb = 0; tb < 4; tb++)
+            for (int i = 0; i < 8; i++)
+                if (subN[tb][i] < NUM_OPS) opmapN[subN[tb][i]] = (BYTE)((tb << 6) | i);
+        uint64_t dispKeyN = nRng() | 1ull;
+        uint64_t nvmDispOff[NUM_OPS];
+        for (int j = 0; j < NUM_OPS; j++) nvmDispOff[j] = (uint64_t)g_vmOffPtr[j] ^ dispKeyN;
+        VMK nk; uint8_t phN[8]; memcpy(phN, &baseKey, 8);
+        vmkInit(nk, baseKey, phN); vmkStep(nk, 16);
+        uint64_t nk1, nk2; vmkFin(nk, nk1, nk2);
+        uint32_t canOffN[8] = {}; BYTE canExpN[8] = {};
+        Bytes nonceCode = makeVmProgram(opmapN, (uint32_t)nRng(), canOffN, canExpN, 0);
+        // pad to the fixed region size with encoded NOPs
+        BYTE encNOP = opmapN[NOP_I];
+        if (nonceCode.size() > NVM_CODE_SZ) {
+            printf(CLR_RED "error:" CLR_RST " nonce VM program too large (%zu > %d)\n", nonceCode.size(), NVM_CODE_SZ);
+            return false;
+        }
+        while (nonceCode.size() < NVM_CODE_SZ) nonceCode.push_back(encNOP);
+        // encrypt a copy of the nonce; the plaintext stays in `nonce` for stubKey
+        BYTE encNonce[16];
+        memcpy(encNonce, nonce, 16);
+        Bytes encNonceB(encNonce, encNonce + 16);
+        vmEncryptPayload(encNonceB, nk1, nk2);
+        // assemble + obfuscate the region (baseKey only)
+        NvmHead nv = {};
+        memcpy(nv.vmCode, nonceCode.data(), NVM_CODE_SZ);
+        for (int i = 0; i < NVM_CODE_SZ; i++) nv.vmCode[i] ^= (BYTE)(baseKey >> ((i * 3) & 63));
+        memcpy(nv.subtables, subN, sizeof(nv.subtables));
+        for (int i = 0; i < (int)sizeof(nv.subtables); i++)
+            ((BYTE*)nv.subtables)[i] ^= (BYTE)(baseKey >> ((i * 5) & 63));
+        memcpy(nv.dispOff, nvmDispOff, sizeof(nv.dispOff));
+        nv.dispKeyX = dispKeyN ^ baseKey;
+        memcpy(nv.encNonce, encNonceB.data(), 16);
+        nvmRegion.resize(sizeof(NvmHead));
+        memcpy(nvmRegion.data(), &nv, sizeof(nv));
+    }
+    uint64_t stubKey = mixNonce(baseKey, nonce);
     uint8_t fh[32];
     { SHAX256 h; shax256i(&h); shax256u(&h, orig.data(), orig.size()); shax256f(&h, fh); }
 
@@ -2358,6 +2551,9 @@ bool pack(const std::string& in, const std::string& out, bool vm, bool comp, boo
     if (!saveFile(out, stub)) return false;
     // cloneRes disabled: LoadLibraryExA intermittently locks output file
     Bytes result = loadFile(out);
+    // v7.5 (#4): the VM-protected nonce region sits between the stub image and
+    // the Tail; the stub locates it via the baseKey-masked tail offset.
+    result.insert(result.end(), nvmRegion.begin(), nvmRegion.end());
 
     Tail t;
     memcpy(t.sig, _pd_sig, 8);
@@ -2425,10 +2621,10 @@ bool pack(const std::string& in, const std::string& out, bool vm, bool comp, boo
         std::mt19937 crng((uint32_t)(stubKey ^ result.size()));
         std::shuffle(rawOrder, rawOrder + 4, crng);
 
-        // write Tail placeholder
+        // write Tail placeholder (TAIL_SER_MAX: real TLVs + possible decoys)
         tailOff = (DWORD)result.size();
         size_t tailPos = result.size();
-        result.resize(result.size() + TAIL_SERIALIZED_SZ);
+        result.resize(result.size() + TAIL_SER_MAX);
 
         for (int ci = 0; ci < 4; ci++) {
             size_t gapSz = 128 + (crng() % 513);
@@ -2454,7 +2650,7 @@ bool pack(const std::string& in, const std::string& out, bool vm, bool comp, boo
                 (DWORD)pxRng(), (DWORD)pxRng(),
                 (DWORD)pxRng(), (DWORD)pxRng()
             };
-            size_t overlayStart = tailPos + TAIL_SERIALIZED_SZ;
+            size_t overlayStart = tailPos + TAIL_SER_MAX;
             size_t overlayLen   = result.size() - overlayStart;
             size_t nWords = overlayLen / 4;
             if (nWords >= 2) {
@@ -2466,20 +2662,10 @@ bool pack(const std::string& in, const std::string& out, bool vm, bool comp, boo
                 result[overlayStart + i] ^= (BYTE)(tailKey >> ((i & 3) * 8));
             }
 
-            // Patch 4 encoded key words into stub guard block
-            DWORD enc[4] = {
-                pxKey[0] ^ 0xFEEDF00D,
-                pxKey[1] ^ 0xCAFEBABE,
-                pxKey[2] ^ 0xDEADBEEF,
-                pxKey[3] ^ 0x8BADF00D
-            };
-            DWORD guard1 = 0xC0DE1337, guard2 = 0xB007DEAD;
-            for (size_t i = 0; i + 24 <= tailPos; i++) {
-                if (*(DWORD*)&result[i] == guard1 && *(DWORD*)&result[i + 20] == guard2) {
-                    for (int j = 0; j < 4; j++)
-                        *(DWORD*)&result[i + 4 + j * 4] = enc[j];
-                    break;
-                }
+            // v7.5: encode key words into the Tail with stubKey-derived masks.
+            // (v7.4 patched them into a .pxkey guard block with fixed XOR constants.)
+            for (int j = 0; j < 4; j++) {
+                t.pxEnc[j] = pxKey[j] ^ pxKeyMask(stubKey, j);
             }
         }
 
@@ -2495,15 +2681,24 @@ bool pack(const std::string& in, const std::string& out, bool vm, bool comp, boo
         }
         t.chunkCnt ^= (BYTE)((stubKey >> 24) & 0xFF);
 
-        Bytes serTail = serializeTail(t, (uint32_t)(stubKey ^ result.size()));
+        // v7.5 (#2): TLV stream seed = stubKey ^ FINAL file size (final = current + tailOff 4 + trailing junk 16)
+        Bytes serTail = serializeTail(t, (uint32_t)(stubKey ^ (uint64_t)(result.size() + 0x14)));
         memcpy(&result[tailPos], serTail.data(), serTail.size());
     }
-    // encrypt tail offset
-    DWORD encTailOff = tailOff ^ (DWORD)(stubKey & 0xFFFFFFFF);
+    // encrypt the NVM region START with baseKey -- the stub locates the region,
+    // recovers the nonce, and derives the tail position as nvmOff + NVM_REGION_SZ
+    DWORD encTailOff = (DWORD)(tailOff - NVM_REGION_SZ) ^ (DWORD)(baseKey & 0xFFFFFFFF);
     result.push_back(encTailOff & 0xFF);
     result.push_back((encTailOff >> 8) & 0xFF);
     result.push_back((encTailOff >> 16) & 0xFF);
     result.push_back((encTailOff >> 24) & 0xFF);
+    // v7.5 (#4): trailing 16 bytes are random junk -- the real nonce lives only in
+    // the VM-protected NvmHead region
+    {
+        LARGE_INTEGER jqpc; QueryPerformanceCounter(&jqpc);
+        std::mt19937_64 jRng(GetTickCount64() ^ (uint64_t)jqpc.QuadPart ^ (uint64_t)(uintptr_t)&jRng);
+        for (int i = 0; i < 16; i++) result.push_back((BYTE)(jRng() & 0xFF));
+    }
 
     if (noconsole) {
         IMAGE_DOS_HEADER* hdr = (IMAGE_DOS_HEADER*)result.data();
